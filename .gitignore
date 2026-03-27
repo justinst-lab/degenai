@@ -1,0 +1,29 @@
+# Dependencies
+node_modules/
+
+# Environment — NEVER commit this
+.env
+*.env
+.env.*
+!.env.example
+
+# Runtime data — auto-generated, stays local
+data/
+logs/
+*.log
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+
+# Private keys
+*.key
+*.pem
+
+# Lock files and coverage
+package-lock.json
+coverage/

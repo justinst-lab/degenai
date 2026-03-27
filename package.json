@@ -1,0 +1,22 @@
+{
+  "name": "degenai-bot",
+  "version": "1.0.0",
+  "description": "Autonomous Solana memecoin trading agent with Claude brain + Twitter posting",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dry-run": "DRY_RUN=true node src/index.js"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.24.0",
+    "@solana/web3.js": "^1.91.6",
+    "@solana/spl-token": "^0.4.6",
+    "axios": "^1.6.8",
+    "bs58": "^5.0.0",
+    "dotenv": "^16.4.5",
+    "twitter-api-v2": "^1.17.0",
+    "node-cron": "^3.0.3",
+    "winston": "^3.13.0"
+  }
+}
