@@ -53,6 +53,52 @@ Output JSON only:
     }
   }
 
+  // ── Step 2a: Extended thinking decision cycle (Claude Opus) ──────────────
+  // Uses extended thinking for deeper analysis when ENABLE_REASONING=true.
+  // Falls back to makeDecisions() on any failure.
+
+  async makeDecisionsWithReasoning({ coins, openPositions, learningContext, strategyRules, capitalSol, maxPositionSol, sentimentContext = '', onchainContext = '' }) {
+    const system = `${BASE_SYSTEM}
+
+YOUR CURRENT STRATEGY RULES (you wrote these yourself based on experience):
+${strategyRules.map((r, i) => `${i + 1}. ${r}`).join('\n')}`;
+
+    const prompt = buildDecisionPrompt({ coins, openPositions, learningContext, capitalSol, maxPositionSol, sentimentContext, onchainContext });
+
+    logger.info('🧠 Claude (extended thinking) making decisions...');
+    try {
+      const msg = await client.messages.create({
+        model:      'claude-opus-4-1-20250805',
+        max_tokens: 16000,
+        thinking: {
+          type:          'enabled',
+          budget_tokens: 10000,
+        },
+        system,
+        messages: [{ role: 'user', content: prompt }],
+      });
+
+      const thinking = msg.content.find(b => b.type === 'thinking')?.thinking || '';
+      const text     = msg.content.find(b => b.type === 'text')?.text         || '';
+
+      try {
+        const clean = text.replace(/```json|```/g, '').trim();
+        const json  = JSON.parse(clean);
+        const actions = json.decisions?.map(d => `${d.action} ${d.symbol}`).join(', ') || 'none';
+        logger.info(`🧠 [Extended] Decisions: ${actions}`);
+        logger.info(`🧠 [Extended] Sentiment: ${json.marketSentiment} | ${json.summary}`);
+        return { ...json, thinking };
+      } catch (e) {
+        logger.error(`Extended thinking parse failed: ${e.message}\nRaw: ${text.slice(0, 400)}`);
+        return { decisions: [], summary: 'Parse error', marketSentiment: 'neutral', thinking };
+      }
+    } catch (e) {
+      logger.error(`Extended thinking API call failed: ${e.message} — falling back to standard model`);
+      const fallback = await this.makeDecisions({ coins, openPositions, learningContext, strategyRules, capitalSol, maxPositionSol });
+      return { ...fallback, thinking: '' };
+    }
+  }
+
   // ── Step 2: Main decision cycle ───────────────────────────────────────────
 
   async makeDecisions({ coins, openPositions, learningContext, strategyRules, capitalSol, maxPositionSol }) {
@@ -249,7 +295,7 @@ Max 240 chars. Make it sound impressive that a bot is self-improving. Reference 
 
 // ─── Decision prompt ──────────────────────────────────────────────────────────
 
-function buildDecisionPrompt({ coins, openPositions, learningContext, capitalSol, maxPositionSol }) {
+function buildDecisionPrompt({ coins, openPositions, learningContext, capitalSol, maxPositionSol, sentimentContext = '', onchainContext = '' }) {
   const coinList = coins.map(c => `
   ${c.symbol} (${c.name}):
     Price SOL: ${c.jupiterPriceSol?.toFixed(10) || 'N/A'} | USD: $${c.price?.toFixed(8) || 'N/A'}
@@ -268,6 +314,8 @@ function buildDecisionPrompt({ coins, openPositions, learningContext, capitalSol
   }).join('\n') || '  None';
 
   return `${learningContext}
+${sentimentContext}
+${onchainContext}
 
 === CURRENT MARKET (${new Date().toUTCString()}) ===
 ${coinList}

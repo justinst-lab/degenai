@@ -12,6 +12,9 @@ import { ConsensusDetector } from './consensus.js';
 import { CopyTrader } from './copytrader.js';
 import WALLETS, { CABAL_WALLETS, getWallet } from './wallets.js';
 import { logger } from './logger.js';
+import { TwitterSentimentMonitor } from './twitter-sentiment.js';
+import { OnChainScanner } from './onchain-scanner.js';
+import { ReasoningOrchestrator } from './reasoning.js';
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 
@@ -27,6 +30,8 @@ const CONFIG = {
   consensusSizeSol: parseFloat(process.env.CONSENSUS_TRADE_SIZE_SOL || '0.08'),
   webhookPort:      parseInt(process.env.WEBHOOK_PORT            || '3000'),
   webhookPublicUrl: process.env.WEBHOOK_PUBLIC_URL               || null,
+  enableReasoning:  process.env.ENABLE_REASONING                 === 'true',
+  postThinking:     process.env.POST_THINKING_THREADS            === 'true',
 };
 
 // ─── Init ─────────────────────────────────────────────────────────────────────
@@ -69,6 +74,17 @@ if (!CONFIG.dryRun) {
 }
 
 const copyTrader = new CopyTrader({ wallet, memory, ai, twitter, config: CONFIG });
+
+const sentimentMonitor = new TwitterSentimentMonitor({
+  apiKey:       process.env.TWITTER_API_KEY,
+  apiSecret:    process.env.TWITTER_API_SECRET,
+  accessToken:  process.env.TWITTER_ACCESS_TOKEN,
+  accessSecret: process.env.TWITTER_ACCESS_SECRET,
+});
+
+const onchainScanner = new OnChainScanner({ heliusApiKey });
+
+const reasoning = new ReasoningOrchestrator({ twitter, ai });
 
 // ─── Handle incoming wallet signal ───────────────────────────────────────────
 
@@ -295,14 +311,42 @@ async function runCycle() {
       consensus.buildContext(),
     ].join('');
 
-    const { decisions, summary, marketSentiment } = await ai.makeDecisions({
-      coins,
-      openPositions:    memory.getOpenPositions(),
-      learningContext,
-      strategyRules:    memory.getStrategyRules(),
-      capitalSol:       balanceSol,
-      maxPositionSol:   balanceSol * CONFIG.maxPositionPct,
-    });
+    // Gather Twitter sentiment and on-chain signals in parallel
+    const coinSymbols = coins.map(c => c.symbol);
+    const [sentimentMap, onchainMap] = await Promise.all([
+      sentimentMonitor.scanCoins(coinSymbols).catch(e => { logger.warn(`Sentiment scan failed: ${e.message}`); return {}; }),
+      onchainScanner.scanCoins(coins).catch(e => { logger.warn(`On-chain scan failed: ${e.message}`); return {}; }),
+    ]);
+
+    const sentimentContext = sentimentMonitor.buildContext(sentimentMap);
+    const onchainContext   = onchainScanner.buildContext(onchainMap);
+
+    // Use extended thinking when ENABLE_REASONING=true, otherwise standard Claude
+    let decisionResult;
+    if (CONFIG.enableReasoning) {
+      decisionResult = await ai.makeDecisionsWithReasoning({
+        coins,
+        openPositions:    memory.getOpenPositions(),
+        learningContext,
+        strategyRules:    memory.getStrategyRules(),
+        capitalSol:       balanceSol,
+        maxPositionSol:   balanceSol * CONFIG.maxPositionPct,
+        sentimentContext,
+        onchainContext,
+      });
+    } else {
+      decisionResult = await ai.makeDecisions({
+        coins,
+        openPositions:    memory.getOpenPositions(),
+        learningContext,
+        strategyRules:    memory.getStrategyRules(),
+        capitalSol:       balanceSol,
+        maxPositionSol:   balanceSol * CONFIG.maxPositionPct,
+      });
+      decisionResult.thinking = '';
+    }
+
+    const { decisions, summary, marketSentiment, thinking } = decisionResult;
 
     logger.info(`📊 ${marketSentiment.toUpperCase()} | ${summary}`);
 
@@ -324,6 +368,16 @@ async function runCycle() {
     // Prune consensus stale signals
     consensus.prune();
     memory.updateLastScan();
+
+    // Optionally post extended thinking thread to Twitter
+    if (CONFIG.postThinking && thinking) {
+      await twitter.postThinkingThread({
+        thinking,
+        decisions,
+        marketSentiment,
+        handle: CONFIG.handle,
+      }).catch(e => logger.warn(`Thinking thread post failed: ${e.message}`));
+    }
 
   } catch (e) {
     logger.error(`❌ Cycle: ${e.message}`);
@@ -440,6 +494,10 @@ async function main() {
   logger.info(`Copy size:    ${CONFIG.copyTradeSizeSol} SOL | Consensus: ${CONFIG.consensusSizeSol} SOL`);
   logger.info(`Circuit:      -${process.env.MAX_DAILY_LOSS_SOL||0.3} SOL daily | ${process.env.MAX_CONSECUTIVE_LOSSES||4} consec losses`);
   logger.info(`Telegram:     ${process.env.TELEGRAM_BOT_TOKEN ? '✅' : '❌ not set'}`);
+  logger.info(`Reasoning:    ${CONFIG.enableReasoning ? '✅ Claude Opus (extended thinking)' : '⚪ standard (set ENABLE_REASONING=true to enable)'}`);
+  logger.info(`Sentiment:    ${sentimentMonitor.enabled ? '✅ Twitter sentiment active' : '⚪ disabled (Twitter creds needed)'}`);
+  logger.info(`On-chain:     ${onchainScanner.enabled ? '✅ Helius on-chain scanner active' : '⚪ disabled (HELIUS_API_KEY needed)'}`);
+  logger.info(`Thinking:     ${CONFIG.postThinking ? '✅ Posts reasoning threads to Twitter' : '⚪ disabled (set POST_THINKING_THREADS=true)'}`);
   logger.info('');
 
   startServer();
@@ -459,6 +517,19 @@ async function main() {
   await runCycle();
   cron.schedule(`*/${CONFIG.scanIntervalMin} * * * *`, runCycle);
   logger.info(`⏰ AI scan: every ${CONFIG.scanIntervalMin}min`);
+
+  // Weekly performance summary (every Sunday at noon UTC)
+  if (CONFIG.postThinking) {
+    cron.schedule('0 12 * * 0', async () => {
+      if (guardian.isHalted()) return;
+      await reasoning.postWeeklySummary({
+        trades: memory.getAllTrades(),
+        stats:  memory.getStats(),
+        handle: CONFIG.handle,
+      }).catch(e => logger.warn(`Weekly summary failed: ${e.message}`));
+    });
+    logger.info('📅 Weekly summary: every Sunday at noon UTC');
+  }
 
   await guardian.alert(
     `🤖 DEGEN.AI online\n${WALLETS.length} wallets tracked\n${CABAL_WALLETS.length} cabal auto-copy\nConsensus detection active`,

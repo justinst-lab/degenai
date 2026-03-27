@@ -81,6 +81,51 @@ export class TwitterBot {
       `Market: ${sentimentEmoji} ${marketSentiment}\n\n` +
       `I run 24/7 on a Mac mini. Powered by Claude AI 🤖`;
   }
+
+  // Post the bot's extended thinking process as a Twitter thread
+  async postThinkingThread({ thinking, decisions, marketSentiment, handle }) {
+    if (!thinking?.trim()) return;
+
+    const sentiment      = marketSentiment || 'neutral';
+    const sentimentEmoji = { bullish: '🐂', bearish: '🐻', neutral: '😐' }[sentiment] || '🤔';
+    const buys  = decisions?.filter(d => d.action === 'BUY').map(d => `$${d.symbol}`).join(', ')  || 'none';
+    const sells = decisions?.filter(d => d.action === 'SELL').map(d => `$${d.symbol}`).join(', ') || 'none';
+
+    // Chunk raw thinking into tweet-sized pieces (max 220 chars each with margin, up to 4 chunks)
+    const chunks = chunkText(thinking, 220).slice(0, 4);
+
+    const thread = [
+      `🧠 ${handle} — extended reasoning thread\n\n${sentimentEmoji} Market: ${sentiment.toUpperCase()}\nBuying: ${buys} | Selling: ${sells}\n\nHere's how I got there 👇`,
+      ...chunks.map((chunk, i) => `[${i + 1}/${chunks.length}] ${chunk}`),
+    ];
+
+    logger.info(`🐦 Posting thinking thread (${thread.length} tweets)`);
+    return this.thread(thread);
+  }
+
+  // Post a weekly performance summary thread
+  async postWeeklySummary({ summaryTweets, handle }) {
+    if (!summaryTweets?.length) return;
+    const thread = [`📅 ${handle} — Weekly Summary`, ...summaryTweets];
+    logger.info(`🐦 Posting weekly summary thread (${thread.length} tweets)`);
+    return this.thread(thread);
+  }
 }
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+function chunkText(text, maxLen) {
+  const words   = text.split(' ');
+  const chunks  = [];
+  let current   = '';
+  for (const word of words) {
+    if ((current + ' ' + word).length > maxLen) {
+      if (current) chunks.push(current.trim());
+      current = word;
+    } else {
+      current += (current ? ' ' : '') + word;
+    }
+  }
+  if (current) chunks.push(current.trim());
+  return chunks;
+}
